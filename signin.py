@@ -391,13 +391,54 @@ def _windows_registry_runtimes():
                                         _registry_text(winreg, entry, field), icon=field == "DisplayIcon")
                                     if path and ntpath.normcase(path) not in seen:
                                         seen.add(ntpath.normcase(path))
-                                        if os.path.isfile(path):
-                                            yield path
+                                        if not os.path.isfile(path):
+                                            continue
+                                        # 新版 launcher 不实现助手协议，同安装目录下的
+                                        # versions/<ver>/WorkBuddy-app.exe 等优先产出
+                                        for app_exe in _app_exes_in(ntpath.dirname(path)):
+                                            key = ntpath.normcase(app_exe)
+                                            if key not in seen:
+                                                seen.add(key)
+                                                yield app_exe
+                                        yield path
                         except OSError:
                             # Deleted entries and access-denied subkeys are normal.
                             continue
             except OSError:
                 continue
+
+
+def _version_key(name):
+    """版本目录名排序键：数值段逐段比较，5.12.1 > 5.9.10。"""
+    parts = []
+    for piece in re.split(r"[.-]", name):
+        parts.append((0, int(piece), "") if piece.isdigit() else (1, 0, piece))
+    return tuple(parts)
+
+
+def _app_exes_in(base):
+    """安装目录下的新版主程序候选，优先级从高到低。
+
+    5.12 起客户端改为 launcher（WorkBuddy.exe）+ versions/<ver>/WorkBuddy-app.exe
+    布局；launcher 不实现凭据助手协议，必须先定位真正的 app 可执行文件。
+    """
+    found = []
+    versions_dir = os.path.join(base, "versions")
+    try:
+        entries = os.listdir(versions_dir)
+    except OSError:
+        entries = []
+    versioned = []
+    for name in entries:
+        exe = os.path.join(versions_dir, name, "WorkBuddy-app.exe")
+        if os.path.isfile(exe):
+            versioned.append((_version_key(name), exe))
+    for _, exe in sorted(versioned, key=lambda item: item[0], reverse=True):
+        found.append(exe)
+    flat = os.path.join(base, "WorkBuddy-app.exe")
+    if os.path.isfile(flat):
+        found.append(flat)
+    return found
 
 
 def find_workbuddy_runtime():
@@ -411,10 +452,18 @@ def find_workbuddy_runtime():
     candidates = []
     if sys.platform == "win32":
         local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
-        candidates.append(os.path.join(local, "Programs", "WorkBuddy", "WorkBuddy.exe"))
+        roots = [os.path.join(local, "Programs")]
         for name in ("ProgramFiles", "ProgramFiles(x86)"):
             if os.environ.get(name):
-                candidates.append(os.path.join(os.environ[name], "WorkBuddy", "WorkBuddy.exe"))
+                roots.append(os.environ[name])
+        legacy = []
+        for root in roots:
+            base = os.path.join(root, "WorkBuddy")
+            candidates.extend(_app_exes_in(base))
+            launcher = os.path.join(base, "WorkBuddy.exe")
+            if os.path.isfile(launcher):
+                legacy.append(launcher)
+        candidates.extend(legacy)
     elif sys.platform == "darwin":
         candidates = [_mac_runtime(os.path.join(root, "WorkBuddy.app"))
                       for root in ("/Applications", os.path.join(home, "Applications"))]
@@ -423,9 +472,13 @@ def find_workbuddy_runtime():
             return os.path.abspath(path)
     if sys.platform == "win32":
         with closing(_windows_registry_runtimes()) as entries:
-            registered = next(entries, None)
+            registered = [path for path in entries if os.path.isfile(path)]
+        apps = [path for path in registered
+                if ntpath.basename(path).casefold() == "workbuddy-app.exe"]
+        if apps:
+            return apps[0]
         if registered:
-            return registered
+            return registered[0]
     raise AuthError("RUNTIME_NOT_FOUND")
 
 
